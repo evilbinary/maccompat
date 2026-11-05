@@ -172,3 +172,99 @@ lldb -b -o "settings set target.env-vars ..." --source-on-crash cmds.txt -o run 
 | `Expected in: flat namespace` | 扁平化后某个系统框架的依赖没进全局作用域，考虑预加载对应库 |
 | 程序行为异常但能启动 | 先 `unset` 两个变量做对比，确认是不是扁平化导致 |
 | sqlite 仍报旧版本语法错误 | `DYLD_PRINT_LIBRARIES` 确认命中哪个库；install name 是否已改 |
+| `__ZTT...` / `__ZTV...` 找不到 | 缺的是 vtable/VTT，除成员外还要显式实例化整个类 |
+| 脚本类命令报同样的 dyld 错误 | 变量在 `env`/`bash` 层被清掉，用 `macrun` 启动 |
+
+## 9. libc++：被从内联改成 dylib 导出的 iostream 家族
+
+cursor-agent 的 node 报：
+
+```
+dyld: Symbol not found: __ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj
+  Expected in: /usr/lib/libc++.1.dylib
+```
+
+demangle 后是 `std::__1::basic_filebuf<char>::open(char const*, unsigned int)`。
+
+关键事实：**10.15 的 libc++.1.dylib 里一个 `filebuf`/`ifstream` 符号都没有**
+（`nm -gU /usr/lib/libc++.1.dylib | grep -ci filebuf` → 0）。也就是说老版 libc++ 把这些
+类完全内联在头文件里，dylib 不导出；新版 libc++ 改成了 dylib 导出，于是用新 SDK 编译的
+程序会引用外部符号。
+
+既然这些符号在系统库里本来就不存在，**不会冲突**，最干净的做法是用同一份系统头文件
+把它们显式实例化：
+
+```cpp
+template class std::basic_filebuf<char>;
+template class std::basic_ifstream<char>;
+template class std::basic_ofstream<char>;
+template class std::basic_fstream<char>;
+template class std::basic_stringbuf<char>;
+template class std::basic_stringstream<char>;
+template class std::basic_istringstream<char>;
+template class std::basic_ostringstream<char>;
+template class std::basic_iostream<char>;
+template class std::basic_streambuf<char>;
+```
+
+注意只能逐个类补：只实例化 `basic_ifstream` 不够，它内部会用到 `basic_stringbuf` 的
+vtable；缺 vtable/VTT 时 dyld 报的是 `__ZTV...` / `__ZTT...`，不是成员函数名。
+补的时候按报错顺序逐个加入即可（本次顺序：filebuf → ifstream → stringstream → stringbuf）。
+
+编译成独立 dylib（`libcxxcompat.dylib`，117 个符号），与其它垫片一起预加载。
+
+另外新版 libc++（18+）新增了 hardening 失败入口：
+
+```
+dyld: Symbol not found: __ZNSt3__122__libcpp_verbose_abortEPKcz
+```
+
+即 `std::__1::__libcpp_verbose_abort(char const*, ...)`，老 libc++ 没有。实现为
+"vfprintf 到 stderr + abort"，与 libc++ 自身行为一致。
+
+版本升级会带来新的缺失符号（cursor-agent 从 2026.02.13 自动升级到 2026.11.05 后，
+就多出了 `basic_stringbuf::str()`、`basic_filebuf` 移动构造和 `__libcpp_verbose_abort`）。
+处理套路不变：跑一次 `nm -u` 与系统导出表做差集，按缺的符号补实例化或实现。
+
+## 10. 脚本类程序：为什么必须换 bash 副本
+
+`cursor-agent` 是 `#!/usr/bin/env bash` 的脚本。直接
+
+```sh
+source env.sh && cursor-agent
+```
+
+会在 dyld 层丢变量，因为：
+
+1. 内核按 shebang 启动 `/usr/bin/env`；
+2. `env`、`/bin/bash` 都是**平台二进制（platform binary）**，dyld 在它们启动时会从环境里
+   删掉 `DYLD_*`；
+3. 所以 `bash` 内再 `exec node` 时，环境里已经没有注入变量。
+
+实测（同一 shell 里 `export` 后）：
+
+```
+/bin/bash        -c 'echo $DYLD_INSERT_LIBRARIES'   ->  (空)
+拷贝出的 bash    -c 'echo $DYLD_INSERT_LIBRARIES'   ->  /usr/local/lib/maccompat/...
+/usr/bin/env bash -c 'echo $DYLD_INSERT_LIBRARIES'  ->  (空)
+```
+
+非平台二进制（拷贝出来、签名失效的 bash）不会被清理，所以 `macrun` 用
+`/usr/local/lib/maccompat/bash` 执行脚本，变量就能一路传到 node。
+
+注意这只影响"新起的进程"：在已经跑起来的交互 shell 里 `source env.sh` 设置的变量不受影响，
+因为清理只发生在进程加载阶段。这也是为什么 opencode（原生二进制）直接运行没问题，
+而 cursor-agent（bash 脚本）需要 `macrun`。
+
+**为什么不"自动"对所有命令生效**：清理发生在 `env`/`bash` 加载阶段，属于 dyld 的强制行为，
+没有环境变量能绕过。唯一能做的是在"命令解析"这一层拦截——也就是 shell 函数/别名，
+或者往 PATH 前面放一个可执行包装。前者不落盘、不改任何程序文件，因此选它：
+
+```sh
+mcauto cursor-agent      # 定义 cursor-agent() { macrun "$(type -P cursor-agent)" "$@"; }
+cursor-agent --version   # 之后和普通命令一样用
+```
+
+`mcauto` 内部用 `type -P` 取真实路径（而不是 `command -v`，后者会返回刚定义的函数名），
+保证脚本里的 `$0`/`dirname` 指向正确目录——cursor-agent 就是靠这个找同目录下的 node 的。
+写进 `~/.zshrc` 或 `~/.bashrc` 可以持久化。
