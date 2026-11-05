@@ -1,0 +1,174 @@
+# 设计说明与调试记录
+
+## 1. 问题模型
+
+目标程序在 macOS 13 SDK 下编译、`LC_BUILD_VERSION minos 13.0`，在 macOS 10.15 上加载时
+dyld 只按符号名查找，不按 `minos` 拒绝，所以第一道坎是**符号找不到**：
+
+```
+dyld: Symbol not found: _preadv$NOCANCEL
+  Referenced from: <program> (which was built for Mac OS X 13.0)
+  Expected in: /usr/lib/libSystem.B.dylib
+```
+
+把缺失符号补上之后还会遇到两类"版本差"问题：ICU 新 API、系统 sqlite 太老。
+
+## 2. 为什么注入 dylib 之后仍然找不到符号
+
+Mach-O 的符号绑定有两种：
+
+- **二级命名空间（two-level namespace）**：记录 `(库序号, 符号名)`，dyld 只在指定库里查。
+  目标程序写成 `LC_LOAD_DYLIB libSystem` + 该库序号，所以 `DYLD_INSERT_LIBRARIES`
+  里放一个同名字符号是**查不到的**。
+- **扁平命名空间（flat namespace）**：只记符号名，按镜像加载顺序全局查。
+
+`DYLD_FORCE_FLAT_NAMESPACE=1` 会把所有镜像的查找改成扁平，插入的库排在主程序之后、
+系统库之前，因此能命中垫片。这是本项目必须成对使用的两个变量。
+
+代价：整个进程（含后续 dlopen 的框架）都变成扁平查找，见第 5 节。
+
+## 3. libSystem 层
+
+### 3.1 `$NOCANCEL` 后缀
+
+`preadv$NOCANCEL` 不是新函数，而是 Apple 在 libsystem_kernel 里为"不可被 pthread 取消
+打断"的系统调用版本准备的符号，`preadv` 本身在 macOS 11 才有。所以两个名字都要提供：
+
+```c
+ssize_t compat_preadv(int, const struct iovec *, int, off_t) __asm__("_preadv");
+ssize_t compat_preadv_nc(int, const struct iovec *, int, off_t) __asm__("_preadv$NOCANCEL");
+```
+
+注意 asm 别名在 Mach-O 上要**连前导下划线一起写**（`_preadv`），否则链接出来的符号是
+`preadv`，dyld 仍然找不到。
+
+实现用 `pread`/`pwrite` 逐 iovec 循环：遇短读立即停止并返回已读长度，与真实 `preadv` 一致。
+
+### 3.2 `__ulock_wait2`
+
+```
+int __ulock_wait2(uint32_t op, void *addr, uint64_t value, uint64_t timeout_ns, uint64_t value2);
+```
+
+老系统只有 `__ulock_wait(op, addr, value32, timeout_us)`：
+
+- `op` 1..4 是比较等待的 32 位操作，直接转发（value 取低 32 位，超时 ns→us，0 表示无限）。
+- `op` 5/6 是 64 位比较等待，老内核没有对应操作，用 200us 间隔轮询模拟：
+  值变了返回 0，超时返回 `ETIMEDOUT(60)`。
+
+轮询会浪费一点 CPU（Bun 的线程池会用到 64 位操作），但语义正确。
+
+## 4. ICU 层：原型必须完全对齐
+
+老系统 ICU 64 缺少 ICU 74 的入口。能等价实现的真实现，纯新特性的返回失败码。
+
+**踩坑**：`ucal_getHostTimeZone` 最初按 `const char *(const UCalendar *, UErrorCode *)`
+猜原型，结果进程在该函数里 `EXC_BAD_ACCESS at 0x20`。反汇编调用点才看清真实签名：
+
+```
+movq -0xb0(%rbp), %rdi     ; 结果缓冲
+movl $0x7fffffff, %esi
+andl -0xa8(%rbp), %esi     ; 容量
+leaq -0x38(%rbp), %rdx     ; &UErrorCode
+callq ucal_getHostTimeZone
+```
+
+即：
+
+```c
+int32_t ucal_getHostTimeZone(UChar *result, int32_t resultCapacity, UErrorCode *ec);
+```
+
+桩函数里 `*ec = ...` 写到了 `rsi`(0x20)，所以崩在 0x20。教训：**ICU 新 API 的原型必须查
+头文件，不能按名字推断**；原型错的时候症状是"写坏内存"，不是"符号找不到"。
+
+`ubrk_clone` 是老系统唯一可等价实现的：ICU 74 提供 clone，老系统有
+`ubrk_safeClone`，直接转发即可；否则 `Intl.Segmenter` 初始化就抛
+`failed to initialize Segments`。
+
+## 5. 扁平命名空间的连带影响
+
+`DYLD_FORCE_FLAT_NAMESPACE=1` 之后，系统框架的符号查找也变扁平了。实测踩到两次：
+
+1. `Security.framework` dlopen 失败：`CFNetwork` 的 `_sqlite3_bind_text`
+   "Expected in: flat namespace" —— 那时全局作用域里还没有 sqlite。
+2. 预加载新版 sqlite 后，`CoreData` 缺 `__sqlite3_db_clone` —— 它要的是 Apple 私有符号，
+   新库没有。
+
+处理方式：垫片里补 `__sqlite3_db_clone`（用 `sqlite3_backup_*` 真实现）和 5 个桩
+（snapshot / intarray），把"新库没有的私有符号"补齐，框架就能绑定成功。
+
+## 6. sqlite 替换机制
+
+部分程序（Bun 打包的 CLI 就是）在运行期 `dlopen` 系统 sqlite，而不是静态链接：
+`otool -L` 里没有 libsqlite3，但运行后 `DYLD_PRINT_LIBRARIES=1` 能看到
+
+```
+dyld: loaded: ... /usr/lib/libsqlite3.dylib
+```
+
+10.15 自带 3.28，不支持 `RETURNING`（3.35+），于是服务端 SQL 全挂。
+
+尝试过但**无效**的办法：
+
+- `DYLD_FALLBACK_LIBRARY_PATH` 指向新版目录 —— 共享缓存里的系统库优先。
+- `DYLD_VERSIONED_LIBRARY_PATH` —— 对 `/usr/lib` 下的缓存库不做替换。
+
+**有效**的办法：
+
+1. 拷贝一份 3.35+ 的 `libsqlite3.dylib` 到兼容目录；
+2. `install_name_tool -id /usr/lib/libsqlite3.dylib <副本>` 把它的 install name 伪装成系统路径；
+3. 通过 `DYLD_INSERT_LIBRARIES` 预先加载它。
+
+dyld 处理 `dlopen("/usr/lib/libsqlite3.dylib")` 时会先检查已加载镜像，install name 匹配
+就复用，不会再去共享缓存加载系统库。验证方式是 `DYLD_PRINT_LIBRARIES=1` 应只看到
+`/usr/local/lib/maccompat/libsqlite3.dylib`。
+
+副作用就是第 5 节：框架会命中新库，需要补私有符号。
+
+## 7. 调试方法
+
+### 7.1 看真实加载/崩溃点
+
+```sh
+DYLD_PRINT_LIBRARIES=1 <program> 2>&1 | grep -i sqlite
+```
+
+硬编码运行的程序（hardened runtime，`codesign -dv` 里 `flags=0x10000(runtime)`）不允许
+调试器附加，需要复制一份并重签：
+
+```sh
+cp <program> /tmp/dbg && codesign -f -s - --entitlements ent.plist /tmp/dbg
+# ent.plist 里给 com.apple.security.get-task-allow=true
+```
+
+### 7.2 lldb 批处理抓栈
+
+lldb 会**剥掉继承来的 `DYLD_*`**，要在调试器内部设置：
+
+```
+settings set target.env-vars DYLD_FORCE_FLAT_NAMESPACE=1 DYLD_INSERT_LIBRARIES=<libs>
+```
+
+崩溃栈用 `--source-on-crash` 自动打印，避免交互：
+
+```sh
+lldb -b -o "settings set target.env-vars ..." --source-on-crash cmds.txt -o run -- /tmp/dbg serve
+# cmds.txt: thread backtrace all / register read ...
+```
+
+### 7.3 SIP 程序会吞掉 DYLD_*
+
+`/bin/sh`、`/usr/bin/script` 等受保护程序启动时会把 `DYLD_*` 从环境里清掉。用
+`script`/`sudo` 之类做包装时会"变量没生效"，此时用 `env VAR=... prog` 显式再传一次即可
+——这只影响测试手段，正常在交互 shell 里 `source env.sh` 不受影响（变量是运行中设置的）。
+
+## 8. 排错清单
+
+| 现象 | 检查 |
+| --- | --- |
+| `Symbol not found` 依旧 | 是否漏了 `DYLD_FORCE_FLAT_NAMESPACE=1`；asm 别名的下划线是否正确 |
+| 启动即段错误（地址很小，如 0x20） | 桩函数原型不对，按头文件核对参数个数 |
+| `Expected in: flat namespace` | 扁平化后某个系统框架的依赖没进全局作用域，考虑预加载对应库 |
+| 程序行为异常但能启动 | 先 `unset` 两个变量做对比，确认是不是扁平化导致 |
+| sqlite 仍报旧版本语法错误 | `DYLD_PRINT_LIBRARIES` 确认命中哪个库；install name 是否已改 |
