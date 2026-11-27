@@ -8,7 +8,11 @@
 # 原因: /usr/bin/env 和 /bin/bash 都是受 SIP 保护的平台二进制, 启动时会清掉
 # DYLD_*, 只有换成不受限的 bash 副本执行, 注入变量才能传到子进程。
 #
-# 恢复原状: unset DYLD_INSERT_LIBRARIES DYLD_FORCE_FLAT_NAMESPACE; unset -f macrun
+# hardened GUI .app(例如 AweSun)要用:
+#   mcapp /Applications/AweSun.app
+# 它会生成去掉 hardened runtime 的副本, 不改原 app。
+#
+# 恢复原状: unset DYLD_INSERT_LIBRARIES DYLD_FORCE_FLAT_NAMESPACE; unset -f macrun mcapp
 # 只临时用一次: 不 source, 直接在命令前加这两个变量。
 
 _MACCOMPAT_DIR=${MACCOMPAT_DIR:-/usr/local/lib/maccompat}
@@ -57,6 +61,17 @@ macrun() {
             ;;
     esac
     "$_mc_bash" "$_mc_cmd" "$@"
+}
+
+# 对 hardened runtime 的 .app 生成兼容副本并启动。
+# 例如: mcapp /Applications/AweSun.app
+mcapp() {
+    local _mc_dir=${MACCOMPAT_DIR:-/usr/local/lib/maccompat}
+    if [ ! -x "$_mc_dir/mcapp" ]; then
+        echo "maccompat: mcapp not found: $_mc_dir/mcapp" >&2
+        return 127
+    fi
+    "$_mc_dir/mcapp" "$@"
 }
 
 # 让脚本类命令可以直接使用: mcauto cursor-agent 之后, 直接敲 cursor-agent 即可。

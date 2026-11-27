@@ -16,12 +16,17 @@ check_file() {
     if [ -f "$1" ]; then ok "存在 $1"; else bad "缺少 $1"; fi
 }
 
+check_exec() {
+    if [ -x "$1" ]; then ok "可执行 $1"; else bad "不可执行 $1"; fi
+}
+
 echo "== 安装文件 =="
 check_file "$COMPAT_DIR/libmaccompat.dylib"
 check_file "$COMPAT_DIR/libcxxcompat.dylib"
 check_file "$COMPAT_DIR/libsqlite3.dylib"
 check_file "$COMPAT_DIR/env.sh"
 check_file "$COMPAT_DIR/bash"
+check_exec "$COMPAT_DIR/mcapp"
 
 echo "== 导出符号 =="
 syms=$(nm -gU "$COMPAT_DIR/libmaccompat.dylib" 2>/dev/null | grep -c ' T ')

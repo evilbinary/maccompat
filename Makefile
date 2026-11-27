@@ -57,6 +57,7 @@ install: $(LIB) $(CXXLIB) $(SQLITE_BUILD)
 	rm -f $(SQLITE_DST)
 	cp $(SQLITE_BUILD) $(SQLITE_DST)
 	install -m 644 env.sh $(COMPAT_DIR)/env.sh
+	install -m 755 scripts/mcapp.sh $(COMPAT_DIR)/mcapp
 	# 非受限 bash 副本: #!/usr/bin/env bash 的脚本程序经 env 会丢掉 DYLD_*,
 	# 用这份副本执行才能把注入变量传给子进程(见 docs/design.md)
 	rm -f $(COMPAT_DIR)/bash

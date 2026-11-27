@@ -2,15 +2,18 @@
 
 在低版本 macOS（10.15.7 已验证）上运行面向 macOS 11/13+ 编译的程序。
 
-不改目标程序、不写包装脚本，只用环境变量注入几个 dylib 来补齐缺失符号和过老的系统库。
+默认不改目标程序、不写包装脚本，只用环境变量注入几个 dylib 来补齐缺失符号和过老的系统库。
+少数 hardened GUI app 会忽略注入，这时用 `mcapp` 在副本上去掉 hardened runtime。
 
 已适配的程序：
 
 - [opencode](https://opencode.ai) 2.2.5（Bun 1.4 打包）：`--version`、`--help`、`models`、TUI 全部可用
 - [cursor-agent](https://cursor.com) 2026.02.13（Node.js + libc++）：`--version`、`--help` 可用
   （脚本类程序需要用 `macrun` 启动，原因见下文）
+- AweSun 16.8.0（Flutter + FreeRDP，hardened .app）：主界面可启动
+  （需要 `mcapp` 生成副本，原因见“hardened .app”一节）
 
-## 能解决的四类报错
+## 能解决的几类报错
 
 | 报错 | 原因 |
 | --- | --- |
@@ -18,6 +21,7 @@
 | `TypeError: failed to initialize Segments` | 程序用了 ICU 74+ 的新 API，系统 ICU 太老 |
 | `SQLiteError: near "returning": syntax error` | 程序在运行期 dlopen 系统 sqlite（3.28），不支持 `RETURNING` 等新语法 |
 | `dyld: Symbol not found: __ZNSt3__113basic_filebuf...` | 程序用新版 libc++ 编译，引用了 10.15 的 libc++ 不导出的 iostream 家族符号 |
+| `Library not loaded: .../AVFAudio.framework/...` | 程序按 macOS 11+ SDK 链接顶层 AVFAudio；10.15 的 AVFAudio 嵌在 AVFoundation 里。hardened app 需用 `mcapp` |
 
 ## 快速开始
 
@@ -29,6 +33,7 @@ source /usr/local/lib/maccompat/env.sh
 opencode            # 普通二进制程序, 直接运行
 macrun cursor-agent # 脚本类程序(#!/usr/bin/env bash), 用 macrun 启动
 mcauto cursor-agent # 也可以注册一次, 之后直接敲 cursor-agent
+mcapp /Applications/AweSun.app # hardened GUI app: 生成兼容副本并启动
 ```
 
 `make install` 需要本机有 3.35+ 的 sqlite（默认取 Homebrew 的
@@ -54,8 +59,39 @@ DYLD_INSERT_LIBRARIES=/usr/local/lib/maccompat/libmaccompat.dylib:/usr/local/lib
 
 ```sh
 unset DYLD_INSERT_LIBRARIES DYLD_FORCE_FLAT_NAMESPACE
-unset -f macrun
+unset -f macrun mcapp
 ```
+
+## hardened .app（AweSun）
+
+有些 GUI 程序开了 hardened runtime，dyld 会忽略 `DYLD_*` 和 framework fallback 路径，
+所以注入 dylib 这条路走不通；它们还可能链接了 macOS 11+ 才提升为顶层框架的库，
+例如 AweSun 的 FreeRDP 链接了 `/System/Library/Frameworks/AVFAudio.framework`，
+而 10.15 的 AVFAudio 嵌在 `AVFoundation.framework` 里。
+
+`mcapp` 生成一个可运行的副本：
+
+```sh
+source /usr/local/lib/maccompat/env.sh
+mcapp /Applications/AweSun.app
+```
+
+它做三件事：
+
+1. 在 `~/Library/Frameworks` 建立 `AVFAudio.framework` 符号链接，指向
+   `AVFoundation.framework/Versions/A/Frameworks/AVFAudio.framework`；
+2. 把 app 复制到 `~/Applications/AweSun-maccompat.app`；
+3. 只对副本的主程序做 ad-hoc 重签，去掉 hardened runtime（子框架保留原签名），
+   然后启动副本。
+
+`mcapp -n /Applications/AweSun.app` 只准备副本不启动。副本路径也可以作为第二个参数传入。
+
+注意：
+
+- 重签只发生在副本上，`/Applications/AweSun.app` 本身不改；
+- 副本不再是 Developer ID 签名，TCC（麦克风/摄像头/屏幕录制等）权限可能需要重新授予；
+- app 自动更新后会替换回原版，需要重新运行一次 `mcapp`；
+- 这是针对“注入解决不了”的场景的补充手段，普通命令行程序仍应优先用 `env.sh` 注入。
 
 ## 组成
 
@@ -65,7 +101,8 @@ unset -f macrun
 | `libcxxcompat.dylib` | libc++ 补充，显式实例化 iostream 家族，导出 117 个符号 |
 | `libsqlite3.dylib` | 新版 sqlite 副本，install name 伪装成 `/usr/lib/libsqlite3.dylib` |
 | `bash` | `/bin/bash` 的非受限副本，供 `macrun` 启动脚本类程序 |
-| `env.sh` | 导出 `DYLD_INSERT_LIBRARIES` / `DYLD_FORCE_FLAT_NAMESPACE`，定义 `macrun` |
+| `mcapp` | 为 hardened `.app` 生成去掉 hardened runtime 的兼容副本，并补齐新框架路径 |
+| `env.sh` | 导出 `DYLD_INSERT_LIBRARIES` / `DYLD_FORCE_FLAT_NAMESPACE`，定义 `macrun` / `mcapp` |
 
 ## 符号清单
 
@@ -127,6 +164,8 @@ unset -f macrun
   shell 函数（内部转 `macrun`），之后用法和普通命令一致；写进 `~/.zshrc` 只是
   一行的事。
 - `mcauto`/`macrun` 都在 `env.sh` 里定义，只影响当前 shell，不改任何程序文件。
+- hardened runtime 的 GUI app 会忽略 `DYLD_*`，且 `library validation` 会拒绝注入的库；
+  这类程序用 `mcapp`（只操作副本），不要指望 `env.sh` 的注入生效。
 - 环境变量会被子进程继承。这也是必要的：目标程序常常再 fork 出服务进程。
 - 默认按 `x86_64` 构建。ARM 机器用 `make ARCH=arm64`（未实测）。
 - 本方案解决"符号缺失 / 系统库太老"这一类问题；如果程序依赖的是新系统行为
@@ -159,6 +198,9 @@ macOS 10.15.7 / x86_64：
   TUI 在伪终端下连续渲染 30 秒，无 panic、无 500、无 SQLite 报错
 - cursor-agent 2026.11.05：`macrun cursor-agent --version` → `2026.11.05-86047df`；
   `--help` 正常输出；`mcauto cursor-agent` 后可直接运行 `cursor-agent`
+- AweSun 16.8.0：原版启动时报 `Library not loaded: .../AVFAudio.framework`；
+  `mcapp /Applications/AweSun.app` 后主界面正常启动，`DYLD_PRINT_LIBRARIES` 显示
+  AVFAudio 从 `AVFoundation.framework/.../AVFAudio.framework` 加载
 - 同环境下 `git` / `python3` / `node` / `curl` 正常
 
 ## 目录结构
@@ -174,6 +216,7 @@ maccompat/
 │   ├── sqlite.c       Apple 私有 sqlite 符号
 │   └── libcxx.cpp     libc++ iostream 家族显式实例化
 ├── scripts/
+│   ├── mcapp.sh       hardened .app 兼容副本（安装为 mcapp）
 │   └── verify.sh      安装自检（make verify）
 └── docs/
     └── design.md      原理、调试方法、踩坑记录

@@ -174,6 +174,7 @@ lldb -b -o "settings set target.env-vars ..." --source-on-crash cmds.txt -o run 
 | sqlite 仍报旧版本语法错误 | `DYLD_PRINT_LIBRARIES` 确认命中哪个库；install name 是否已改 |
 | `__ZTT...` / `__ZTV...` 找不到 | 缺的是 vtable/VTT，除成员外还要显式实例化整个类 |
 | 脚本类命令报同样的 dyld 错误 | 变量在 `env`/`bash` 层被清掉，用 `macrun` 启动 |
+| `Library not loaded: .../AVFAudio.framework` | 10.15 的 AVFAudio 嵌在 AVFoundation 里；hardened app 用 `mcapp` 生成副本 |
 
 ## 9. libc++：被从内联改成 dylib 导出的 iostream 家族
 
@@ -268,3 +269,73 @@ cursor-agent --version   # 之后和普通命令一样用
 `mcauto` 内部用 `type -P` 取真实路径（而不是 `command -v`，后者会返回刚定义的函数名），
 保证脚本里的 `$0`/`dirname` 指向正确目录——cursor-agent 就是靠这个找同目录下的 node 的。
 写进 `~/.zshrc` 或 `~/.bashrc` 可以持久化。
+
+## 11. hardened .app：AVFAudio 与 library validation
+
+AweSun 16.8.0 的崩溃信息：
+
+```
+Library not loaded: /System/Library/Frameworks/AVFAudio.framework/Versions/A/AVFAudio
+Referenced from: .../sl_rdp.framework/.../libfreerdp-client2.2.dylib
+Reason: image not found
+```
+
+这不是缺符号，而是**缺整个 framework 的顶层路径**：
+
+- macOS 11 起 `AVFAudio.framework` 是独立框架；
+- 10.15 没有这个顶层目录，只有
+  `/System/Library/Frameworks/AVFoundation.framework/Versions/A/Frameworks/AVFAudio.framework`；
+- AweSun 里这份 FreeRDP 是 `LC_BUILD_VERSION minos 26.0` 编译的，依赖的是顶层路径。
+
+如果只是普通二进制，dyld 的 framework fallback 会在 `~/Library/Frameworks` 里找同名框架，
+所以建一个符号链接就能解决：
+
+```sh
+ln -s /System/Library/Frameworks/AVFoundation.framework/Versions/A/Frameworks/AVFAudio.framework \
+      ~/Library/Frameworks/AVFAudio.framework
+```
+
+但 AweSun 主程序带 hardened runtime（`codesign -dv` 里 `flags=0x10000(runtime)`），实测：
+
+- `DYLD_PRINT_LIBRARIES` / `DYLD_INSERT_LIBRARIES` 全部被忽略；
+- 把符号链接放到 `~/Library/Frameworks` 后仍报 image not found，说明 fallback 也不生效；
+- 只改 app 内的 dylib、再用 ad-hoc 重签这个 dylib，会被 `library validation` 拒绝：
+  `mapped file has no Team ID and is not a platform binary`。
+
+#### mcapp 的做法
+
+对 app 副本只重签**主程序**，去掉 hardened runtime：
+
+```sh
+codesign --force --sign - --preserve-metadata=entitlements \
+    ~/Applications/AweSun-maccompat.app
+```
+
+这样：
+
+1. 主程序不再是 hardened，进程级 `library validation` 不再启用；
+2. dyld 的 framework fallback 恢复，`~/Library/Frameworks/AVFAudio.framework` 能命中；
+3. app 内子框架保留原 Developer ID 签名，仍然可以加载；
+4. 原 `/Applications/AweSun.app` 完全不动。
+
+`mcapp` 还处理了复制（APFS clone）和去 quarantine。验证方式：
+
+```sh
+DYLD_PRINT_LIBRARIES=1 \
+  ~/Applications/AweSun-maccompat.app/Contents/MacOS/AweSun 2>&1 |
+  grep -E 'AVFAudio|AVFoundation'
+```
+
+应看到 AVFAudio 从 `AVFoundation.framework/.../AVFAudio.framework` 加载。
+
+#### 另一个可行但更重的办法
+
+`install_name_tool -change` 把依赖改成嵌套 AVFAudio 的路径，再对整个副本
+`codesign --force --deep --sign -`。也实测可启动，但会改 Mach-O 并重签所有子组件；
+`mcapp` 选择只重签主程序，副作用更小。
+
+#### 局限
+
+- 重签后不再是 Developer ID 签名，TCC 权限（麦克风/摄像头/屏幕录制）可能重新询问；
+- app 自动更新会换回原版，需要重新跑 `mcapp`；
+- 只对 app 副本生效；系统级安装的 helper/service 仍是原版。
