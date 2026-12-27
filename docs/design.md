@@ -212,7 +212,7 @@ template class std::basic_streambuf<char>;
 vtable；缺 vtable/VTT 时 dyld 报的是 `__ZTV...` / `__ZTT...`，不是成员函数名。
 补的时候按报错顺序逐个加入即可（本次顺序：filebuf → ifstream → stringstream → stringbuf）。
 
-编译成独立 dylib（`libcxxcompat.dylib`，117 个符号），与其它垫片一起预加载。
+编译成独立 dylib（`libcxxcompat.dylib`，118 个符号），与其它垫片一起预加载。
 
 另外新版 libc++（18+）新增了 hardening 失败入口：
 
@@ -222,6 +222,36 @@ dyld: Symbol not found: __ZNSt3__122__libcpp_verbose_abortEPKcz
 
 即 `std::__1::__libcpp_verbose_abort(char const*, ...)`，老 libc++ 没有。实现为
 "vfprintf 到 stderr + abort"，与 libc++ 自身行为一致。
+
+### 浮点 `to_chars`（node 26）
+
+node 从 v26 起多引用了一个符号：
+
+```
+dyld: Symbol not found: __ZNSt3__18to_charsEPcS0_dNS_12chars_formatEi
+```
+
+demangle 后是 `std::__1::to_chars(char*, char*, double, std::__1::chars_format, int)`，
+即 C++17 `<charconv>` 浮点格式化的带精度重载。
+
+这比 iostream 家族麻烦：10.15 的自带头文件里**根本没有浮点重载的声明**（顶部注释里
+列了 synopsis，实际没有代码），系统 dylib 也不导出，所以没有"实例化"这条路。直接用
+asm 别名造出同名符号，内部用 C locale 的 `snprintf_l` 等价实现四种格式：
+
+| `chars_format` | 值 | 底层格式 |
+| --- | --- | --- |
+| `scientific` | 1 | `%.*e` |
+| `fixed` | 2 | `%.*f` |
+| `general` | 3 | `%.*g` |
+| `hex` | 4 | `%.*a`，再裁掉 printf 自带的 `0x` 前缀 |
+
+要点：
+
+- 两趟式：先 `snprintf_l(NULL, 0, ...)` 取所需长度，超缓冲区就按规范返回
+  `{last, std::errc::value_too_large}`（底层是 `EOVERFLOW`），不会越界写；
+- 返回结构 `{ char*; std::errc; }` 是 8+4 字节、8 字节对齐的普通 struct，x86_64 上
+  由 RAX/RDX 返回，不用动 ABI，符号名用 `__asm__` 写死即可；
+- 用 `_c_locale` 保证小数点永远是 `.`，不受用户 locale 影响。
 
 版本升级会带来新的缺失符号（cursor-agent 从 2026.02.13 自动升级到 2026.11.05 后，
 就多出了 `basic_stringbuf::str()`、`basic_filebuf` 移动构造和 `__libcpp_verbose_abort`）。

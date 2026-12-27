@@ -33,7 +33,14 @@ syms=$(nm -gU "$COMPAT_DIR/libmaccompat.dylib" 2>/dev/null | grep -c ' T ')
 [ "${syms:-0}" -ge 24 ] && ok "libmaccompat: $syms 个" || bad "libmaccompat 符号数异常: ${syms:-0}"
 
 csyms=$(nm -gU "$COMPAT_DIR/libcxxcompat.dylib" 2>/dev/null | grep -c ' [TS] ')
-[ "${csyms:-0}" -ge 117 ] && ok "libcxxcompat: $csyms 个" || bad "libcxxcompat 符号数异常: ${csyms:-0}"
+[ "${csyms:-0}" -ge 118 ] && ok "libcxxcompat: $csyms 个" || bad "libcxxcompat 符号数异常: ${csyms:-0}"
+
+if nm -gU "$COMPAT_DIR/libcxxcompat.dylib" 2>/dev/null | grep -q \
+    '__ZNSt3__18to_charsEPcS0_dNS_12chars_formatEi'; then
+    ok "libcxxcompat: 导出 to_chars(double, chars_format, precision)"
+else
+    bad "libcxxcompat 缺少 to_chars(double) 符号"
+fi
 
 echo "== sqlite install name =="
 sqlite_id=$(otool -D "$COMPAT_DIR/libsqlite3.dylib" 2>/dev/null | tail -n 1)

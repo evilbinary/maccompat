@@ -10,6 +10,8 @@
 - [opencode](https://opencode.ai) 2.2.5（Bun 1.4 打包）：`--version`、`--help`、`models`、TUI 全部可用
 - [cursor-agent](https://cursor.com) 2026.02.13（Node.js + libc++）：`--version`、`--help` 可用
   （脚本类程序需要用 `macrun` 启动，原因见下文）
+- [Node.js](https://nodejs.org) v24.13.1 / v26.15.1（nvm 安装）：`--version`、`-e` 脚本运行正常
+  （v26 补了浮点 `to_chars`，原因见[符号清单](#符号清单)）
 - AweSun 16.8.0（Flutter + FreeRDP，hardened .app）：主界面可启动
   （需要 `mcapp` 生成副本，原因见“hardened .app”一节）
 
@@ -21,6 +23,7 @@
 | `TypeError: failed to initialize Segments` | 程序用了 ICU 74+ 的新 API，系统 ICU 太老 |
 | `SQLiteError: near "returning": syntax error` | 程序在运行期 dlopen 系统 sqlite（3.28），不支持 `RETURNING` 等新语法 |
 | `dyld: Symbol not found: __ZNSt3__113basic_filebuf...` | 程序用新版 libc++ 编译，引用了 10.15 的 libc++ 不导出的 iostream 家族符号 |
+| `dyld: Symbol not found: __ZNSt3__18to_charsEPcS0_dNS_12chars_formatEi` | 程序引用 C++17 浮点 `to_chars`，新版 libc++ 才在 dylib 导出，10.15 没有 |
 | `Library not loaded: .../AVFAudio.framework/...` | 程序按 macOS 11+ SDK 链接顶层 AVFAudio；10.15 的 AVFAudio 嵌在 AVFoundation 里。hardened app 需用 `mcapp` |
 
 ## 快速开始
@@ -98,7 +101,7 @@ mcapp /Applications/AweSun.app
 | 文件 | 作用 |
 | --- | --- |
 | `libmaccompat.dylib` | 符号垫片，导出 24 个缺失符号（libSystem 5 + ICU 13 + sqlite 6） |
-| `libcxxcompat.dylib` | libc++ 补充，显式实例化 iostream 家族，导出 117 个符号 |
+| `libcxxcompat.dylib` | libc++ 补充，显式实例化 iostream 家族 + 浮点 `to_chars`，导出 118 个符号 |
 | `libsqlite3.dylib` | 新版 sqlite 副本，install name 伪装成 `/usr/lib/libsqlite3.dylib` |
 | `bash` | `/bin/bash` 的非受限副本，供 `macrun` 启动脚本类程序 |
 | `mcapp` | 为 hardened `.app` 生成去掉 hardened runtime 的兼容副本，并补齐新框架路径 |
@@ -135,6 +138,7 @@ mcapp /Applications/AweSun.app
 | --- | --- |
 | `basic_filebuf` / `basic_ifstream` / `basic_ofstream` / `basic_fstream` / `basic_stringbuf` / `basic_stringstream` / `basic_istringstream` / `basic_ostringstream` / `basic_iostream` / `basic_streambuf`（`char`）的成员、vtable、VTT | 用 10.15 自带头文件显式实例化，生成同名 weak 符号 |
 | `std::__1::__libcpp_verbose_abort` | 打印消息后 `abort()`，与 libc++ 18+ 的 hardening 入口一致 |
+| `std::__1::to_chars`（double + 精度重载） | 用 C locale 的 `snprintf_l` 按 `%.*e`/`%.*f`/`%.*g`/`%.*a` 实现，asm 别名导出同名符号 |
 
 ## 原理简述
 
@@ -198,6 +202,9 @@ macOS 10.15.7 / x86_64：
   TUI 在伪终端下连续渲染 30 秒，无 panic、无 500、无 SQLite 报错
 - cursor-agent 2026.11.05：`macrun cursor-agent --version` → `2026.11.05-86047df`；
   `--help` 正常输出；`mcauto cursor-agent` 后可直接运行 `cursor-agent`
+- Node.js v26.15.1（nvm）：注入前报 `Symbol not found: __ZNSt3__18to_charsEPcS0_dNS_12chars_formatEi`；
+  补符号后 `--version` → `v26.15.1`，`0.1+0.2`、`JSON.stringify`、`toFixed` 等输出与 v24 完全一致；
+  v24.13.1 注入后同样可用
 - AweSun 16.8.0：原版启动时报 `Library not loaded: .../AVFAudio.framework`；
   `mcapp /Applications/AweSun.app` 后主界面正常启动，`DYLD_PRINT_LIBRARIES` 显示
   AVFAudio 从 `AVFoundation.framework/.../AVFAudio.framework` 加载
@@ -214,7 +221,7 @@ maccompat/
 │   ├── libsystem.c    preadv / pwritev / __ulock_wait2
 │   ├── icu.c          ICU 74+ 入口
 │   ├── sqlite.c       Apple 私有 sqlite 符号
-│   └── libcxx.cpp     libc++ iostream 家族显式实例化
+│   └── libcxx.cpp     libc++ iostream 家族显式实例化 + 浮点 to_chars
 ├── scripts/
 │   ├── mcapp.sh       hardened .app 兼容副本（安装为 mcapp）
 │   └── verify.sh      安装自检（make verify）
