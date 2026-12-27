@@ -300,6 +300,26 @@ cursor-agent --version   # 之后和普通命令一样用
 保证脚本里的 `$0`/`dirname` 指向正确目录——cursor-agent 就是靠这个找同目录下的 node 的。
 写进 `~/.zshrc` 或 `~/.bashrc` 可以持久化。
 
+### 10.1 node 脚本（codebuddy）
+
+`codebuddy` 是 `#!/usr/bin/env node` 的脚本（`/usr/local/bin/codebuddy` → `node_modules/
+@tencent-ai/codebuddy-code/bin/codebuddy`）。它和 cursor-agent 是同一类问题，只差最后一环：
+`/usr/bin/env` 已经清掉了 `DYLD_*`，而裸跑的 node v26 沿懒绑定路径随机报缺失符号——
+本次报的是 `__ZNKSt3__115basic_stringbuf...3strEv`
+（`basic_stringbuf::str() const`，node 格式化字符串流时才会触发；注入环境下全量符号
+差集为空，该符号本就由 libcxxcompat 导出，见第 9 节"libc++"一章）。
+
+注意这里**不能**沿用 `macrun` 的 bash 副本套路：JS 不是 shell 脚本，用 bash 解释会直接
+语法错误。所以 `macrun` 会先读脚本第一行，命中 `*node*` 时改用 `type -P node` 找到的
+node 解释器直接启动脚本（`node "$_mc_cmd" "$@"`），注入变量直达 node 进程：
+
+```sh
+macrun codebuddy --version    # -> 2.192.0
+mcauto codebuddy              # 之后直接敲 codebuddy 即可
+```
+
+同一个 `macrun` 里 bash 分支（`cursor-agent`）和 node 分支（`codebuddy`）互不影响。
+
 ## 11. hardened .app：AVFAudio 与 library validation
 
 AweSun 16.8.0 的崩溃信息：

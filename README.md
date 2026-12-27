@@ -10,6 +10,8 @@
 - [opencode](https://opencode.ai) 2.2.5（Bun 1.4 打包）：`--version`、`--help`、`models`、TUI 全部可用
 - [cursor-agent](https://cursor.com) 2026.02.13（Node.js + libc++）：`--version`、`--help` 可用
   （脚本类程序需要用 `macrun` 启动，原因见下文）
+- [codebuddy](https://code.ai/en-us/products/codebuddy) 2.192.0（`#!/usr/bin/env node` 脚本）：
+  `--version`、`--help` 可用（`macrun` 已支持 node 脚本，见下文）
 - [Node.js](https://nodejs.org) v24.13.1 / v26.15.1（nvm 安装）：`--version`、`-e` 脚本运行正常
   （v26 补了浮点 `to_chars`，原因见[符号清单](#符号清单)）
 - AweSun 16.8.0（Flutter + FreeRDP，hardened .app）：主界面可启动
@@ -34,8 +36,9 @@ make install        # 安装到 /usr/local/lib/maccompat
 source /usr/local/lib/maccompat/env.sh
 
 opencode            # 普通二进制程序, 直接运行
-macrun cursor-agent # 脚本类程序(#!/usr/bin/env bash), 用 macrun 启动
-mcauto cursor-agent # 也可以注册一次, 之后直接敲 cursor-agent
+macrun cursor-agent # bash 脚本(#!/usr/bin/env bash), 用 macrun 启动
+macrun codebuddy    # node 脚本(#!/usr/bin/env node), macrun 识别后直接用 node 启动
+mcauto cursor-agent codebuddy # 注册一次, 之后直接敲命令名即可
 mcapp /Applications/AweSun.app # hardened GUI app: 生成兼容副本并启动
 ```
 
@@ -202,6 +205,11 @@ macOS 10.15.7 / x86_64：
   TUI 在伪终端下连续渲染 30 秒，无 panic、无 500、无 SQLite 报错
 - cursor-agent 2026.11.05：`macrun cursor-agent --version` → `2026.11.05-86047df`；
   `--help` 正常输出；`mcauto cursor-agent` 后可直接运行 `cursor-agent`
+- codebuddy 2.192.0：直接运行报
+  `Symbol not found: __ZNKSt3__115basic_stringbuf...3strEv`（注入变量被脚本的
+  `/usr/bin/env` 清掉, node 裸跑触发懒绑定缺失）；
+  全量符号差集显示注入后 node v26 无缺失；`macrun codebuddy --version` →
+  `2.192.0`；`mcauto codebuddy` 后可直接运行 `codebuddy`
 - Node.js v26.15.1（nvm）：注入前报 `Symbol not found: __ZNSt3__18to_charsEPcS0_dNS_12chars_formatEi`；
   补符号后 `--version` → `v26.15.1`，`0.1+0.2`、`JSON.stringify`、`toFixed` 等输出与 v24 完全一致；
   v24.13.1 注入后同样可用

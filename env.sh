@@ -3,10 +3,12 @@
 # 用法: source /usr/local/lib/maccompat/env.sh
 # 之后当前 shell 里直接运行目标程序即可, 不需要改程序, 也不需要包装脚本。
 #
-# 脚本类程序(开头是 #!/usr/bin/env bash, 例如 cursor-agent)要用:
-#   macrun cursor-agent
+# 脚本类程序要用 macrun, 例如:
+#   macrun cursor-agent     # #!/usr/bin/env bash
+#   macrun codebuddy        # #!/usr/bin/env node
 # 原因: /usr/bin/env 和 /bin/bash 都是受 SIP 保护的平台二进制, 启动时会清掉
-# DYLD_*, 只有换成不受限的 bash 副本执行, 注入变量才能传到子进程。
+# DYLD_*, 注入变量传不到子进程。bash 脚本用不受限的 bash 副本执行; node 脚本
+# 直接用 PATH 里的 node 带上脚本路径启动, 见 mcauto/macrun。
 #
 # hardened GUI .app(例如 AweSun)要用:
 #   mcapp /Applications/AweSun.app
@@ -60,6 +62,25 @@ macrun() {
             [ -n "$_mc_real" ] && _mc_cmd=$_mc_real
             ;;
     esac
+
+    # #!/usr/bin/env node 的脚本(例如 codebuddy)不能交给 bash 解释: JS 不是
+    # shell 脚本, 而且 env 是平台二进制会清 DYLD_*。识别后直接用 PATH 里的
+    # node 启动, 注入变量直达 node 进程。
+    local _mc_first
+    _mc_first=$(head -n 1 "$_mc_cmd" 2>/dev/null || true)
+    case "$_mc_first" in
+        *node*)
+            local _mc_node
+            _mc_node=$(type -P node 2>/dev/null || true)
+            if [ -z "$_mc_node" ]; then
+                echo "maccompat: node not found in PATH" >&2
+                return 127
+            fi
+            "$_mc_node" "$_mc_cmd" "$@"
+            return $?
+            ;;
+    esac
+
     "$_mc_bash" "$_mc_cmd" "$@"
 }
 
