@@ -8,13 +8,13 @@ CXX         ?= clang++
 CFLAGS      ?= -O2 -arch $(ARCH)
 CXXFLAGS    ?= -O2 -arch $(ARCH) -std=c++17
 # 允许 ICU / sqlite 符号在运行期解析, 避免与共享缓存里的系统库死链
-LDFLAGS     ?= -Wl,-undefined,dynamic_lookup
+LDFLAGS     ?= -Wl,-undefined,dynamic_lookup -framework Security -framework CoreFoundation
 
 # 新版 sqlite 来源: 需要 3.35+ (支持 RETURNING)。Homebrew: brew install sqlite
 SQLITE_SRC  ?= /usr/local/opt/sqlite/lib/libsqlite3.dylib
 SQLITE_DST  := $(COMPAT_DIR)/libsqlite3.dylib
 
-SRCS := src/libsystem.c src/icu.c src/sqlite.c
+SRCS := src/libsystem.c src/icu.c src/sqlite.c src/security.c
 CXXSRCS := src/libcxx.cpp
 HDRS := src/compat.h
 
